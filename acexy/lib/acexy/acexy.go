@@ -70,6 +70,7 @@ type AceStream struct {
 type ongoingStream struct {
 	clients  uint
 	done     chan struct{}
+	doneOnce sync.Once // guards closing done
 	player   *http.Response
 	stream   *AceStream
 	copier   *Copier
@@ -564,17 +565,13 @@ func (a *Acexy) closeStreamDone(os *ongoingStream, id AceID) {
 	}
 }
 
-// closeDoneOnce closes the stream's done channel exactly once (idempotent, safe under the lock).
-// Caller must hold Acexy.mutex.
+// closeDoneOnce closes the stream's done channel exactly once. The stream loop and the last
+// client leaving can call it at the same time, with or without Acexy.mutex held.
 func (a *Acexy) closeDoneOnce(os *ongoingStream) {
 	if os == nil {
 		return
 	}
-	select {
-	case <-os.done:
-	default:
-		close(os.done)
-	}
+	os.doneOnce.Do(func() { close(os.done) })
 }
 
 // Finishes a stream. The stream is removed from the AceStream backend. If the stream is not
@@ -641,9 +638,7 @@ func (a *Acexy) releaseClosedStream(os *ongoingStream) {
 		_ = os.player.Body.Close()
 	}
 
-	a.mutex.Lock()
 	a.closeDoneOnce(os)
-	a.mutex.Unlock()
 }
 
 // Waits for the stream to finish. The stream is identified by the “id“ identifier. If the stream
