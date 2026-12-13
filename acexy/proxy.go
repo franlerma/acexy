@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"javinator9889/acexy/lib/acexy"
 	"javinator9889/acexy/lib/orchestrator"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -119,19 +121,24 @@ func (p *Proxy) HandleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Set the headers before starting: from then on only the stream writes to the response.
+	switch p.Acexy.Endpoint {
+	case acexy.M3U8_ENDPOINT:
+		w.Header().Set("Content-Type", "application/x-mpegURL")
+	case acexy.MPEG_TS_ENDPOINT:
+		w.Header().Set("Content-Type", "video/MP2T")
+	}
+
 	// And start playing the stream. The `StartStream` will dump the contents of the new or
-	// existing stream to the client. It takes an interface of `io.Writer` to write the stream
-	// contents to. The `http.ResponseWriter` implements the `io.Writer` interface, so we can
-	// pass it directly.
+	// existing stream to the client, from another goroutine.
+	out := &clientWriter{w: w}
 	slog.Debug("Starting stream", "path", r.URL.Path, "id", aceId)
-	if err := p.Acexy.StartStream(stream, w); err != nil {
+	if err := p.Acexy.StartStream(stream, out); err != nil {
+		out.finish()
 		slog.Error("Failed to start stream", "stream", aceId, "error", err)
 		http.Error(w, "Failed to start stream: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-
-	// Update the client headers
-	w.WriteHeader(http.StatusOK)
 
 	// Defer the stream finish. This will be called when the request is done. When in M3U8 mode,
 	// the client connects directly to a subset of endpoints, so we are blind to what the client
@@ -141,19 +148,17 @@ func (p *Proxy) HandleStream(w http.ResponseWriter, r *http.Request) {
 	//
 	// When in MPEG-TS mode, the client connects to the endpoint and waits for the stream to finish.
 	// This is a blocking operation, so we can finish the stream when the client disconnects.
-	switch p.Acexy.Endpoint {
-	case acexy.M3U8_ENDPOINT:
-		w.Header().Set("Content-Type", "application/x-mpegURL")
-		timedOut := acexy.SetTimeout(streamTimeout)
-		defer func() {
-			<-timedOut
-			p.Acexy.StopStream(stream, w)
-		}()
-	case acexy.MPEG_TS_ENDPOINT:
-		w.Header().Set("Content-Type", "video/MP2T")
-		w.Header().Set("Transfer-Encoding", "chunked")
-		defer p.Acexy.StopStream(stream, w)
+	var timedOut <-chan struct{}
+	if p.Acexy.Endpoint == acexy.M3U8_ENDPOINT {
+		timedOut = acexy.SetTimeout(streamTimeout)
 	}
+	defer func() {
+		if timedOut != nil {
+			<-timedOut
+		}
+		p.Acexy.StopStream(stream, out)
+		out.finish()
+	}()
 
 	// And wait for the client to disconnect
 	select {
@@ -161,6 +166,46 @@ func (p *Proxy) HandleStream(w http.ResponseWriter, r *http.Request) {
 		slog.Debug("Client disconnected", "path", r.URL.Path)
 	case <-p.Acexy.WaitStream(stream):
 		slog.Debug("Stream finished", "path", r.URL.Path)
+	}
+}
+
+// finishGrace is how long finish waits for a write in progress before aborting it.
+const finishGrace = time.Second
+
+// clientWriter is the stream's access to a client response. The stream writes from its own
+// goroutine, and a ResponseWriter must not be used once its handler has returned.
+type clientWriter struct {
+	mu       sync.Mutex
+	w        http.ResponseWriter
+	finished bool
+}
+
+func (c *clientWriter) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.finished {
+		return 0, io.ErrClosedPipe
+	}
+	return c.w.Write(p)
+}
+
+// finish rejects further writes and waits for the one in progress, if any. A client that is not
+// reading can block that write forever, so it is aborted after finishGrace.
+func (c *clientWriter) finish() {
+	done := make(chan struct{})
+	go func() {
+		c.mu.Lock()
+		c.finished = true
+		c.mu.Unlock()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(finishGrace):
+		if err := http.NewResponseController(c.w).SetWriteDeadline(time.Now()); err != nil {
+			slog.Debug("Could not abort client write", "error", err)
+		}
+		<-done
 	}
 }
 
