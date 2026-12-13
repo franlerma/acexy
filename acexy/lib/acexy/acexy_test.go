@@ -343,3 +343,43 @@ func TestControlRequestUsesConnectionClose(t *testing.T) {
 		t.Fatalf("expected the control (getstream) request to carry Connection: close, got %d", c)
 	}
 }
+
+// A client leaving (releaseClosedStream) and the stream ending (closeStreamDone) can happen at
+// the same time. Both close the done channel: a double close panics, and if that happens while
+// holding the global mutex the whole proxy hangs.
+func TestConcurrentStreamEndAndRelease(t *testing.T) {
+	a := &Acexy{}
+	a.Init()
+	for i := 0; i < 20000; i++ {
+		os := &ongoingStream{done: make(chan struct{})}
+		var panicked atomic.Bool
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for _, end := range []func(){
+			func() { a.closeStreamDone(os, AceID{}) },
+			func() { a.releaseClosedStream(os) },
+		} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				// net/http recovers handler panics the same way
+				defer func() {
+					if recover() != nil {
+						panicked.Store(true)
+					}
+				}()
+				<-start
+				end()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if panicked.Load() {
+			t.Fatalf("panic closing the stream (iteration %d), mutex still locked: %v", i, !a.mutex.TryLock())
+		}
+		if !a.mutex.TryLock() {
+			t.Fatal("global mutex left locked")
+		}
+		a.mutex.Unlock()
+	}
+}
